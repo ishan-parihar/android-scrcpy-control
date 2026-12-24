@@ -75,8 +75,17 @@ this host, not just read from the docs:
 
 ```
 # /etc/modprobe.d/v4l2loopback.conf
-options v4l2loopback devices=1 exclusive_caps=1 card_label="Android Webcam" video_nr=0
+options v4l2loopback devices=1 exclusive_caps=1 max_buffers=16 card_label="Android Webcam" video_nr=0
 ```
+
+`max_buffers` matters as much as `exclusive_caps`: the buffer pool is
+shared between readers and the default of 2 starves a second consumer.
+With 2, one reader (the panel's ffplay preview, a status probe, a
+browser) can hold every buffer and the next open fails `EBUSY` —
+Chromium reports that as `NotReadableError: Could not start video
+source`.  16 leaves room for a browser, the preview and the frame
+probes at once; verified with three concurrent ffmpeg readers plus
+`webcam capture`.
 
 - `exclusive_caps=0` advertises **Capture and Output together, always**.
   `ffplay`, `ffmpeg` and PipeWire all open it happily — and Chromium
