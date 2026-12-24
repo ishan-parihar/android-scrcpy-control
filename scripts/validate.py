@@ -808,10 +808,11 @@ def check_workable_size() -> None:
           same["ok"] and same["size"] == "1280x720", f"got {same}")
 
     other = at("YU12:8192x8192@30")
-    check("a device at another size the phone can produce is used as it is",
-          other["ok"] and other["size"] == "8192x8192", f"got {other}")
-    check("the reason says the device decides",
-          "reader" in other["reason"], other["reason"])
+    check("a device at another size the phone can produce is moved to "
+          "the wanted size",
+          other["ok"] and other["size"] == "1280x720", f"got {other}")
+    check("the reason says the device is moved",
+          "moved to 1280x720" in other["reason"], other["reason"])
 
     # The device is at a size the phone cannot produce.  The device can
     # be moved, because the size is set through the V4L2 API without
