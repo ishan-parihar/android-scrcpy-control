@@ -31,7 +31,7 @@ import subprocess
 import sys
 import time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
@@ -467,8 +467,7 @@ def _spawn_keep_awake() -> None:
     a missing script is not a reason to fail a start that already
     succeeded.
     """
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "android-keep-awake")
+    script = os.path.join(HERE, "android-keep-awake")
     if not os.path.exists(script):
         return
     try:

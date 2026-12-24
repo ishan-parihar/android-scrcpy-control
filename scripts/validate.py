@@ -105,6 +105,18 @@ def check_cli() -> None:
                             capture_output=True, text=True, timeout=60)
     check("android --help exits cleanly", result.returncode == 0,
           result.stderr.strip())
+
+    # The install links ~/.local/bin/android to this file, so __file__
+    # arrives as a symlink.  HERE must resolve it or the sibling-module
+    # imports below fail on a cold install.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        link = os.path.join(tmp, "android")
+        os.symlink(path, link)
+        linked = subprocess.run(["python3", link, "--help"],
+                                capture_output=True, text=True, timeout=60)
+    check("android --help works through a symlink",
+          linked.returncode == 0, linked.stderr.strip()[:200])
     for command in ("status", "discover", "connect", "pair", "mirror",
                     "webcam", "camera", "shell", "push", "pull", "doctor", "watch"):
         check(f"android {command} is a subcommand", command in result.stdout)

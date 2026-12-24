@@ -9,7 +9,7 @@
 # GUI opens with the current endpoint already filled in.
 set -u
 
-SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 CONNECT="$SKILL_DIR/adb_connect.py"
 DISCOVER="$SKILL_DIR/adb_discover.py"
 LOG_TAG="android-watch"
