@@ -709,6 +709,118 @@ def keep_phone_awake(serial: str) -> dict:
     return result
 
 
+# The screen-off timeout is pinned while a webcam stream runs, because it
+# is the only stay-awake that holds on battery: `svc power stayon` and
+# `stay_on_while_plugged_in` both require the phone to be charging, so on
+# WiFi the screen still times out, the camera HAL releases the camera,
+# and the stream keeps running while writing black frames.  The previous
+# value is saved once so `webcam stop` can put it back; a second start
+# must not overwrite the user's own timeout with the pinned one.
+SCREEN_TIMEOUT_MAX_MS = "2147483647"
+
+
+def _screen_timeout_state_path() -> str:
+    base = os.environ.get(
+        "XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+    return os.path.join(base, "android-scrcpy-control",
+                        "screen-awake.json")
+
+
+def _adb_shell(serial: str, command: str, timeout: int = 20) -> dict:
+    try:
+        proc = subprocess.run(
+            ["adb", "-s", serial, "shell"] + command.split(),
+            capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "detail": str(exc), "out": ""}
+    return {"ok": proc.returncode == 0, "out": proc.stdout.strip(),
+            "detail": (proc.stderr or proc.stdout).strip()[:160]}
+
+
+def hold_screen_awake(serial: str) -> dict:
+    """Pin the screen-on timeout for as long as the stream runs.
+
+    Returns the previous timeout in `previous` so the caller can say
+    what was changed.  The pin is only applied when the current value
+    could be read: a timeout that cannot be restored is worse than one
+    that was never changed.
+    """
+    result: dict = {"ok": False, "detail": "", "previous": ""}
+    current = _adb_shell(serial, "settings get system screen_off_timeout")
+    if not current["ok"]:
+        result["detail"] = (f"could not read the screen timeout: "
+                            f"{current['detail']}")
+        return result
+    previous = current["out"]
+
+    path = _screen_timeout_state_path()
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "w") as handle:
+                json.dump({"screen_off_timeout": previous,
+                           "serial": serial}, handle)
+        except OSError as exc:
+            result["detail"] = f"could not record the screen timeout: {exc}"
+            return result
+
+    put = _adb_shell(
+        serial,
+        f"settings put system screen_off_timeout {SCREEN_TIMEOUT_MAX_MS}")
+    if not put["ok"]:
+        result["detail"] = (f"the phone refused the screen timeout: "
+                            f"{put['detail']}")
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return result
+    result["ok"] = True
+    result["previous"] = previous
+    return result
+
+
+def release_screen_awake(serial: str) -> dict:
+    """Put the screen-off timeout back after the stream ends.
+
+    A missing state file means nothing was pinned, so there is nothing
+    to restore -- the common case when the phone was unreachable for the
+    whole stream and the hold never ran.
+    """
+    result: dict = {"ok": False, "detail": "", "restored": ""}
+    path = _screen_timeout_state_path()
+    try:
+        with open(path) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return result
+    previous = saved.get("screen_off_timeout", "")
+    # The phone the stream ran on is the one that has to be restored;
+    # the serial in the file wins over the caller's guess when they
+    # differ, because a re-paired phone keeps the same adb name only
+    # until it does not.
+    target = saved.get("serial") or serial
+    if previous == "null":
+        shell = _adb_shell(target, "settings delete system screen_off_timeout")
+    elif previous:
+        shell = _adb_shell(
+            target, f"settings put system screen_off_timeout {previous}")
+    else:
+        result["detail"] = "the saved screen timeout was unreadable"
+        return result
+    if not shell["ok"]:
+        result["detail"] = (f"could not restore the screen timeout: "
+                            f"{shell['detail']}")
+        return result
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    result["ok"] = True
+    result["restored"] = previous
+    return result
+
+
 # --------------------------------------------------------------------------
 # the command
 # --------------------------------------------------------------------------

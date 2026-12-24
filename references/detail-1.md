@@ -293,6 +293,25 @@ says `Asleep` when the screen is what stopped it. `android webcam
 status` says `no-signal` when the process is alive but the camera has
 been released, which is the state the wake sequence exists to prevent.
 
+Two mechanisms now cover what the wake sequence alone cannot.  First,
+`webcam start` pins `screen_off_timeout` to its maximum while the
+stream runs (`hold_screen_awake()` / `release_screen_awake()` in
+`android_camera.py`, state in `screen-awake.json`), because it is the
+only stay-awake that holds on battery — `svc power stayon` and
+`stay_on_while_plugged_in` both require charging, and scrcpy's own
+`--stay-awake` has the same limit.  The pin is restored by `webcam
+stop`, including through the service's `ExecStopPost`.  It is not
+guaranteed everywhere: the table above records a window overriding the
+timeout on this device, and where an override is present the pin loses.
+
+Second, `webcam start` spawns `scripts/android-keep-awake`, a detached
+loop that lives exactly as long as a `--v4l2-sink` stream exists.  Every
+45 seconds it checks `mWakefulness`: a phone that is not `Awake` gets
+the full wake sequence, an awake phone gets one `KEYCODE_MENU` — the
+key modern launchers leave unbound — which resets the user-activity
+timer so the screen timeout does not fire.  It is the fallback for the
+case the pin cannot cover, and it exits on its own when the stream does.
+
 ### Which camera is free
 
 The camera is not always the one that was asked for. Another app may hold

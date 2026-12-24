@@ -459,11 +459,40 @@ def cmd_mirror(args) -> int:
     return subprocess.call(argv)
 
 
+def _spawn_keep_awake() -> None:
+    """Start the screen keep-awake watchdog for the running stream.
+
+    Detached and self-terminating: the script loops only while a
+    `--v4l2-sink` stream exists, so it needs no lifecycle management and
+    a missing script is not a reason to fail a start that already
+    succeeded.
+    """
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "android-keep-awake")
+    if not os.path.exists(script):
+        return
+    try:
+        subprocess.Popen([script], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
 def cmd_webcam(args) -> int:
     action = args.action
 
     if action == "stop":
         stopped = android_camera.stop_webcam()
+        # The screen timeout pinned at start goes back too, on whichever
+        # authorized device is there; a phone that is gone simply has
+        # nothing restored, which the state file already allows for.
+        device = adb_connect.authorized_device()
+        if device:
+            released = android_camera.release_screen_awake(device["serial"])
+            if released["ok"]:
+                log(f"the phone's screen timeout is back "
+                    f"({released['restored']} ms)")
         if args.json:
             emit({"stopped": stopped}, True)
         else:
@@ -803,6 +832,18 @@ def cmd_webcam(args) -> int:
     else:
         log(f"could not keep the phone awake: {awake['detail']}")
 
+    # Waking once is not enough on battery: `svc power stayon` only holds
+    # while the phone is charging, so the screen still times out, the
+    # camera HAL releases the camera, and the stream writes black frames
+    # until something wakes the phone again.  The screen-off timeout is
+    # pinned for the life of the stream and put back by `webcam stop`.
+    hold = android_camera.hold_screen_awake(serial)
+    if hold["ok"]:
+        log(f"the screen stays on for the stream "
+            f"(was {hold.get('previous') or 'default'} ms)")
+    else:
+        log(f"could not pin the screen timeout: {hold['detail']}")
+
     # The device has to have a size before anything can read from it.
     # The size is set through the V4L2 API, which needs no root.
     pinned = android_camera.pin_sink_format(sink, args.size)
@@ -880,6 +921,7 @@ def cmd_webcam(args) -> int:
                     f"the camera stream changed the loopback format to "
                     f"{after or '(none)'} and it could not be pinned back: "
                     f"{repinned['detail']}")
+        _spawn_keep_awake()
         log(f"running in the background as pid {process.pid}, log {log_path}")
         if args.json:
             emit({"ok": True, "pid": process.pid, "sink": sink,
@@ -887,6 +929,7 @@ def cmd_webcam(args) -> int:
         return 0
 
     process = subprocess.Popen(argv)
+    _spawn_keep_awake()
 
     # A timeout of 0 means "run until something stops it", not "give up now".
     # process.wait treats 0 as an immediate deadline, so it has to be None.

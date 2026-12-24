@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Keep the phone's screen on while a webcam stream runs.
+#
+# The camera HAL releases the camera when the screen sleeps, and on
+# battery neither `svc power stayon` nor `stay_on_while_plugged_in`
+# holds.  `webcam start` pins `screen_off_timeout`, but a window can
+# override that (a shorter forced timeout that also disables user
+# activity), so this loop is the belt to that pin's suspenders.
+#
+# Every interval it checks the phone is Awake.  When it is not, the
+# wake sequence runs; when it is, one harmless key event resets the
+# user-activity timer so the screen timeout does not fire.  KEYCODE_MENU
+# is the key modern launchers leave unbound -- it is the same key
+# keep_phone_awake uses to wake this device fully -- so it is the
+# safest activity to inject on a phone someone may be holding.  A device
+# that binds MENU to something visible will show it every interval;
+# ANDROID_KEEP_AWAKE_INTERVAL trades responsiveness for intrusiveness.
+#
+# The loop ends when no webcam stream remains, so it is safe to leave
+# running: `android webcam start` spawns it detached and it dies with
+# the stream.  ANDROID_KEEP_AWAKE_INTERVAL overrides the period.
+set -uo pipefail
+
+INTERVAL="${ANDROID_KEEP_AWAKE_INTERVAL:-45}"
+
+stream_running() {
+    pgrep -f -- '--v4l2-sink=' >/dev/null 2>&1
+}
+
+authorized_serial() {
+    adb devices 2>/dev/null | awk '$2 == "device" { print $1; exit }'
+}
+
+wakefulness() {
+    adb -s "$1" shell dumpsys power 2>/dev/null \
+        | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -1
+}
+
+while stream_running; do
+    serial="$(authorized_serial)"
+    if [ -n "$serial" ]; then
+        if [ "$(wakefulness "$serial")" != "Awake" ]; then
+            adb -s "$serial" shell \
+                'input keyevent KEYCODE_WAKEUP; input keyevent KEYCODE_MENU; wm dismiss-keyguard' \
+                >/dev/null 2>&1
+        else
+            adb -s "$serial" shell 'input keyevent KEYCODE_MENU' \
+                >/dev/null 2>&1
+        fi
+    fi
+    sleep "$INTERVAL"
+done
