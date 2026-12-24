@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# qtscrcpy-launch - start QtScrcpy correctly on this Hyprland/Wayland host.
+#
+# Why this wrapper exists (all findings verified on this machine):
+#
+#   1. Every Qt plugin bundled with the Arch qtscrcpy-bin package is built
+#      against a different Qt5 than the system one and fails to load:
+#          /usr/lib/qtscrcpy/plugins/imageformats/libqsvg.so:
+#          undefined symbol: _ZdlPvm, version Qt_5
+#      The system Qt5 plugins under /usr/lib/qt/plugins are complete and
+#      load cleanly, so they must come FIRST in QT_PLUGIN_PATH.
+#
+#   2. QtScrcpy's own defaults for the adb and scrcpy-server paths point at
+#      upstream source-tree locations that do not exist in the packaged
+#      install:
+#          ../../../QtScrcpy/QtScrcpyCore/src/third_party/adb/linux/adb
+#          ../../../QtScrcpy/QtScrcpyCore/src/third_party/scrcpy-server
+#      The package ships them at:
+#          /usr/lib/qtscrcpy/bin/adb
+#          /usr/lib/qtscrcpy/lib/qtscrcpy/scrcpy-server
+#      so both are pinned explicitly via the documented env vars.
+#
+#   3. QtScrcpy has no command-line arguments at all, so a plain launch shows
+#      the device list but never starts the mirror. Starting the mirror needs a
+#      double-click on the device entry in the list.
+#
+#      For a mirror without any GUI automation, use android-mirror, which
+#      drives scrcpy directly.
+#
+# Usage:
+#   qtscrcpy-launch              start the QtScrcpy GUI
+
+set -uo pipefail
+
+QTSCRCPY_ROOT=/usr/lib/qtscrcpy
+QTSCRCPY_BIN="$QTSCRCPY_ROOT/bin/QtScrcpy"
+SYSTEM_QT_PLUGINS=/usr/lib/qt/plugins
+QTSCRCPY_PLUGINS="$QTSCRCPY_ROOT/plugins"
+
+log() { printf '[qtscrcpy] %s\n' "$*" >&2; }
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+[ -x "$QTSCRCPY_BIN" ] || die "QtScrcpy binary not found at $QTSCRCPY_BIN"
+
+# --- 1. Qt plugin path: system plugins first, bundled ones as fallback ------
+# The bundled plugins are ABI-incompatible with the system Qt5. Listing the
+# system directory first makes Qt resolve every plugin from there.
+export QT_PLUGIN_PATH="$SYSTEM_QT_PLUGINS:$QTSCRCPY_PLUGINS${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+
+# --- 2. Pin the adb and scrcpy-server paths to the packaged locations -------
+QTSCRCPY_ADB="$QTSCRCPY_ROOT/bin/adb"
+QTSCRCPY_SERVER="$QTSCRCPY_ROOT/lib/qtscrcpy/scrcpy-server"
+[ -x "$QTSCRCPY_ADB" ] || die "adb not found at $QTSCRCPY_ADB"
+[ -f "$QTSCRCPY_SERVER" ] || die "scrcpy-server not found at $QTSCRCPY_SERVER"
+export QTSCRCPY_ADB_PATH="$QTSCRCPY_ADB"
+export QTSCRCPY_SERVER_PATH="$QTSCRCPY_SERVER"
+
+# The packaged config template lives under share/config, not next to the
+# binary, so point the default lookup at it explicitly.
+export QTSCRCPY_DEFAULT_CONFIG_PATH="$QTSCRCPY_ROOT/share/config"
+export QTSCRCPY_DEFAULT_KEYMAP_PATH="$QTSCRCPY_ROOT/share/keymap"
+
+# --- 3. Make sure a graphical session is reachable --------------------------
+# Launched from a terminal, a systemd unit or a desktop entry, the session
+# variables are often missing and Qt aborts with "Could not load the Qt
+# platform plugin". Source them from the systemd user manager when possible.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    session_env="$(systemctl --user show-environment 2>/dev/null || true)"
+    for key in WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP; do
+        value="$(printf '%s\n' "$session_env" | sed -n "s/^${key}=//p" | head -1)"
+        [ -n "$value" ] && export "$key=$value"
+    done
+fi
+
+# Fallback for environments where systemd is unavailable (or DBUS is not
+# reachable): find the Wayland socket directly in the runtime directory.
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    wl_socket="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' -type s 2>/dev/null | sort | head -1)"
+    if [ -n "$wl_socket" ]; then
+        export WAYLAND_DISPLAY="$(basename "$wl_socket")"
+        [ -z "${XDG_SESSION_TYPE:-}" ] && export XDG_SESSION_TYPE=wayland
+    fi
+fi
+
+# Last resort for X11: pick the first X socket present in the runtime dir.
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    x_socket="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'X11-unix' -type d 2>/dev/null | head -1)"
+    if [ -n "$x_socket" ]; then
+        xnum="$(find "$x_socket" -maxdepth 1 -name 'X*' -type s 2>/dev/null | sort | head -1)"
+        [ -n "$xnum" ] && export DISPLAY=":$(basename "$xnum" | tr -d 'X')"
+    fi
+fi
+
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    die "no Wayland or X11 display available; cannot start QtScrcpy"
+fi
+
+# Qt5 wants colon-separated platform names. The systemd user environment on
+# this host uses a semicolon ("wayland;xcb"), which Qt cannot parse, so
+# normalise it here.
+if [ -n "${QT_QPA_PLATFORM:-}" ]; then
+    qpa="$(printf '%s' "$QT_QPA_PLATFORM" | tr ';' ':')"
+    export QT_QPA_PLATFORM="$qpa"
+fi
+
+# Prefer the native Wayland platform on this Hyprland session.
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${QT_QPA_PLATFORM:-}" ]; then
+    export QT_QPA_PLATFORM=wayland
+fi
+
+# Keep the platform theme consistent with the desktop.
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
+
+# --- 4. Clear a stale single-instance lock ---------------------------------
+# QtScrcpy allows only one instance per user, keyed by a local socket named
+# "QtScrcpy-<user>".  A crashed or force-killed instance leaves the socket
+# behind and every later launch then just exits, which looks like a silent
+# failure.  The lock is only held by a live process, so if the owning pid is
+# gone the lock is safe to remove.
+#
+# The socket name depends on USER or USERNAME, so it is exported explicitly:
+# without them QtScrcpy builds the name "QtScrcpy-" and a second instance
+# started with a different environment would use a different lock.
+export USER="${USER:-$(id -un)}"
+export USERNAME="${USERNAME:-$USER}"
+
+lock_name="QtScrcpy-${USER}"
+lock_file="/tmp/${lock_name}"
+if [ -S "$lock_file" ]; then
+    owner=""
+    if command -v fuser >/dev/null 2>&1; then
+        owner="$(fuser "$lock_file" 2>/dev/null | tr -d ' ')"
+    elif command -v lsof >/dev/null 2>&1; then
+        owner="$(lsof -t "$lock_file" 2>/dev/null | tr -d ' ')"
+    fi
+    if [ -z "$owner" ]; then
+        log "removing stale single-instance lock $lock_file"
+        rm -f "$lock_file"
+    else
+        log "QtScrcpy is already running (pid $owner); the new instance will raise its window"
+    fi
+fi
+
+log "QT_PLUGIN_PATH=$QT_PLUGIN_PATH"
+log "QTSCRCPY_ADB_PATH=$QTSCRCPY_ADB_PATH"
+log "QTSCRCPY_SERVER_PATH=$QTSCRCPY_SERVER_PATH"
+log "QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-<auto>} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} DISPLAY=${DISPLAY:-}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+cd "$QTSCRCPY_ROOT" || die "cannot enter $QTSCRCPY_ROOT"
+exec "$QTSCRCPY_BIN" "$@"

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# android-mirror - one command to see the phone, on this host.
+#
+# scrcpy is the client.  It is fully scriptable, needs no GUI automation,
+# and starts a working mirror with a single command.
+#
+# The device's wireless-debugging port is randomized, so the live endpoint
+# is discovered first and the mirror is started against whatever was found.
+#
+# Usage:
+#   android-mirror              mirror the screen
+#   android-mirror --list       show what discovery found, connect nothing
+#   android-mirror --no-audio   mirror without audio forwarding
+#   android-mirror -- <args>    pass extra arguments to scrcpy
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ADB_CONNECT="$SCRIPT_DIR/adb_connect.py"
+ADB_DISCOVER="$SCRIPT_DIR/adb_discover.py"
+
+if [ ! -f "$ADB_CONNECT" ] || [ ! -f "$ADB_DISCOVER" ]; then
+    printf '[android-mirror] missing helper scripts in %s\n' "$SCRIPT_DIR" >&2
+    exit 1
+fi
+
+LIST_ONLY=0
+EXTRA_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --list)   LIST_ONLY=1; shift ;;
+        --no-audio) EXTRA_ARGS+=(--no-audio); shift ;;
+        --)       shift; EXTRA_ARGS+=("$@"); break ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)        EXTRA_ARGS+=("$1"); shift ;;
+    esac
+done
+
+log() { printf '[android-mirror] %s\n' "$*" >&2; }
+
+# --- discover and connect ---------------------------------------------------
+if [ "$LIST_ONLY" -eq 1 ]; then
+    exec python3 "$ADB_DISCOVER" --json
+fi
+
+connect_json="$(python3 "$ADB_CONNECT" --json 2>/dev/null)"
+SERIAL="$(printf '%s' "$connect_json" | python3 -c \
+    'import json,sys
+try: print(json.load(sys.stdin).get("serial") or "")
+except Exception: print("")')"
+
+if [ -z "$SERIAL" ]; then
+    log "No Android device reachable."
+    log "Turn on Wireless debugging on the phone, then retry."
+    notify-send "Android mirror" "No device found on the network" 2>/dev/null || true
+    exit 1
+fi
+
+log "connected: $SERIAL"
+
+# --- mirror -----------------------------------------------------------------
+# scrcpy needs a display.  When launched from a terminal or a desktop entry
+# the session variables are missing and SDL fails with
+# "Could not initialize SDL video: No available video device".
+if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    session_env="$(systemctl --user show-environment 2>/dev/null || true)"
+    for key in WAYLAND_DISPLAY DISPLAY; do
+        value="$(printf '%s\n' "$session_env" | sed -n "s/^${key}=//p" | head -1)"
+        [ -n "$value" ] && export "$key=$value"
+    done
+    if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+        wl_socket="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' -type s 2>/dev/null | sort | head -1)"
+        [ -n "$wl_socket" ] && export WAYLAND_DISPLAY="$(basename "$wl_socket")"
+    fi
+    if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+        log "no Wayland or X11 display available; cannot start the mirror"
+        exit 1
+    fi
+fi
+
+exec scrcpy -s "$SERIAL" --turn-screen-off --stay-awake --show-touches \
+    "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Wait for the phone to come back, then prove the camera-as-webcam path.
+#
+# This is the one half of the skill that cannot be checked without the
+# phone. It connects when the phone reappears, lists its cameras, starts
+# the stream, captures a frame and stops again, so the result is a file
+# on disk that can be looked at rather than a claim in a log.
+#
+# It runs under a systemd user unit so it survives the shell that
+# started it. The frame it writes is the proof:
+#
+#     ~/.local/state/android-scrcpy-control/phone-proof.png
+
+set -u
+
+SKILL_DIR="$HOME/.agents/skills/android-scrcpy-control"
+CLI="$SKILL_DIR/scripts/android_cli.py"
+STATE_DIR="$HOME/.local/state/android-scrcpy-control"
+LOG="$STATE_DIR/phone-watch.log"
+PROOF="$STATE_DIR/phone-proof.png"
+RESULT="$STATE_DIR/phone-watch.result"
+
+mkdir -p "$STATE_DIR"
+
+log() {
+    printf '%s %s\n' "$(date -Is)" "$*" | tee -a "$LOG"
+}
+
+# A fresh attempt gets a fresh result file, so an old proof is never
+# mistaken for a new one.
+#
+# The proof file is removed here too, not only just before the capture.
+# The script can run for a long time before the phone comes back, and a
+# proof left over from an earlier run would sit on disk the whole time.
+: > "$RESULT"
+rm -f "$PROOF"
+
+log "waiting for the phone"
+
+while true; do
+    # The discovery sweep is the slow part, so it runs on its own and
+    # the connect is tried without it first.
+    if timeout 90 python3 "$CLI" connect --json > "$STATE_DIR/connect.json" 2>/dev/null; then
+        SERIAL=$(python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("serial") or "")
+except Exception:
+    print("")
+' "$STATE_DIR/connect.json" 2>/dev/null)
+    else
+        SERIAL=""
+    fi
+
+    if [ -z "$SERIAL" ]; then
+        # No endpoint answered on the ports already known. The phone
+        # draws a fresh random port when wireless debugging restarts,
+        # so the network is swept for it.
+        timeout 400 python3 "$CLI" discover --network >> "$LOG" 2>&1
+        if timeout 120 python3 "$CLI" connect --json > "$STATE_DIR/connect.json" 2>/dev/null; then
+            SERIAL=$(python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("serial") or "")
+except Exception:
+    print("")
+' "$STATE_DIR/connect.json" 2>/dev/null)
+        else
+            SERIAL=""
+        fi
+    fi
+
+    if [ -z "$SERIAL" ]; then
+        sleep 30
+        continue
+    fi
+
+    log "CONNECTED $SERIAL"
+
+    {
+        echo "serial=$SERIAL"
+        echo "connected_at=$(date -Is)"
+    } > "$RESULT"
+
+    # What cameras the phone actually has.
+    log "camera list:"
+    timeout 120 python3 "$CLI" webcam list --serial "$SERIAL" 2>&1 | tee -a "$LOG"
+    timeout 120 python3 "$CLI" webcam sizes --serial "$SERIAL" 2>&1 | tee -a "$LOG"
+
+    # Start the stream and give it time to deliver frames.
+    log "starting the camera stream"
+    timeout 180 python3 "$CLI" webcam start --serial "$SERIAL" --background 2>&1 | tee -a "$LOG"
+    sleep 12
+
+    log "stream status:"
+    timeout 60 python3 "$CLI" webcam status --serial "$SERIAL" --json 2>&1 | tee -a "$LOG"
+
+    # The proof: a real frame written by the phone's camera.
+    rm -f "$PROOF"
+    timeout 180 python3 "$CLI" webcam capture --serial "$SERIAL" --output "$PROOF" 2>&1 | tee -a "$LOG"
+    CAPTURE_RC=$?
+
+    if [ -s "$PROOF" ]; then
+        log "captured $(stat -c %s "$PROOF") bytes to $PROOF"
+        echo "capture=ok" >> "$RESULT"
+        echo "proof=$PROOF" >> "$RESULT"
+    else
+        log "capture FAILED (exit $CAPTURE_RC)"
+        echo "capture=failed" >> "$RESULT"
+        echo "capture_exit=$CAPTURE_RC" >> "$RESULT"
+    fi
+
+    timeout 120 python3 "$CLI" webcam stop 2>&1 | tee -a "$LOG"
+    log "done"
+    exit 0
+done

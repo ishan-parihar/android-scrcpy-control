@@ -1,0 +1,22 @@
+#!/bin/sh
+# Wait for an authorized adb device, then exit 0.  Used as ExecStartPre by
+# android-webcam.service so a phone that is simply away reads as "waiting"
+# instead of a failed start.  Exits 1 after the timeout so a genuinely
+# stuck setup still surfaces through the unit's start limit.
+#
+# Usage: android-wait-device [timeout_seconds] [interval_seconds]
+set -u
+
+timeout="${1:-300}"
+interval="${2:-5}"
+deadline=$(( $(date +%s) + timeout ))
+
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    if adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {f=1} END{exit !f}'; then
+        exit 0
+    fi
+    sleep "$interval"
+done
+
+echo "android-wait-device: no authorized adb device after ${timeout}s" >&2
+exit 1

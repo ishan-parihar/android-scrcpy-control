@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Watch for an Android device and keep it connected over adb.
+#
+# The phone's wireless-debugging port is randomized and its IP can change, so
+# this re-runs discovery whenever the connection drops. It is meant to run
+# under a systemd user service.
+#
+# It also keeps QtScrcpy's remembered IP and port history up to date, so the
+# GUI opens with the current endpoint already filled in.
+set -u
+
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONNECT="$SKILL_DIR/adb_connect.py"
+DISCOVER="$SKILL_DIR/adb_discover.py"
+LOG_TAG="android-watch"
+
+# The connect result is written to a file and read back, because the
+# serial is passed through JSON.  It lives under the state directory
+# rather than in /tmp, so it is on the same filesystem as the rest of
+# the skill's state and is not swept away by a tmp cleaner.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/android-scrcpy-control"
+mkdir -p "$STATE_DIR"
+RESULT_FILE="$STATE_DIR/watch-connect.$$"
+
+# Consecutive failed discovery rounds.  The phone being away is normal,
+# so the retry interval backs off instead of sweeping the LAN every
+# minute forever: 30s, 60s, 120s, then 240s, reset on any success.
+failures=0
+
+# The result file is cleaned up when the daemon stops, so a kill does
+# not leave it behind.
+cleanup() {
+    rm -f "$RESULT_FILE"
+}
+trap cleanup EXIT INT TERM
+
+log() {
+    printf '%s %s\n' "$(date -Is)" "$*"
+}
+
+authorized() {
+    adb devices 2>/dev/null | awk 'NR>1 && $2=="device"' | grep -q .
+}
+
+# Tell whether the phone is offering adb at all, using the skill's own
+# protocol-level probe rather than a bare TCP connect. A bare connect to the
+# wrong port says nothing useful; a correct CNXN packet gets AUTH or STLS
+# back from a live adbd.
+#
+# Only a live endpoint counts. The list also holds remembered endpoints
+# that are not answering, so a non-empty list on its own would report the
+# phone as present when it is simply off the network.
+#
+# Every known endpoint is checked, not just the pinned host. The pinned
+# host is where the phone was last seen, and the phone takes a new lease
+# and a new port when it comes back, so looking only there would make
+# this report the phone as gone even when it is answering at a new
+# address.
+phone_offering_adb() {
+    local hosts=()
+    if [ -n "${ANDROID_HOST:-}" ]; then
+        hosts=(--host "$ANDROID_HOST")
+    fi
+    python3 "$DISCOVER" "${hosts[@]+"${hosts[@]}"}" --json 2>/dev/null \
+        | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+# The discovery script prints a list of endpoint objects.
+if isinstance(data, dict):
+    data = data.get("endpoints") or data.get("results") or []
+live = [e for e in data
+        if e.get("reachable") and e.get("mode") not in (None, "none")]
+sys.exit(0 if live else 1)
+'
+}
+
+while true; do
+    if authorized; then
+        failures=0
+        sleep 20
+        continue
+    fi
+
+    host_args=()
+    if [ -n "${ANDROID_HOST:-}" ]; then
+        host_args=(--host "$ANDROID_HOST")
+    fi
+
+    log "no authorized device, attempting discovery"
+    if python3 "$CONNECT" "${host_args[@]+"${host_args[@]}"}" --json >"$RESULT_FILE" 2>/dev/null; then
+        serial="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("serial") or "")' "$RESULT_FILE" 2>/dev/null)"
+        failures=0
+        log "connected: ${serial:-unknown}"
+
+        # Refresh QtScrcpy's saved IP/port history so its wireless-connect
+        # fields hold the live endpoint on the next launch.
+        if [ -n "$serial" ] && [[ "$serial" == *:* ]]; then
+            ip="${serial%%:*}"
+            port="${serial##*:}"
+            python3 - "$ip" "$port" <<'PY' 2>/dev/null
+import configparser
+import os
+import sys
+
+ip, port = sys.argv[1], sys.argv[2]
+path = os.path.expanduser(
+    "~/.local/share/QtScrcpy/QtScrcpy/config/userdata.ini")
+parser = configparser.RawConfigParser()
+parser.optionxform = str
+if os.path.isfile(path):
+    parser.read(path)
+
+if not parser.has_section("General"):
+    parser.add_section("General")
+
+def update(key, value):
+    items = [v.strip() for v in parser.get("General", key, fallback="").split(",") if v.strip()]
+    items = [v for v in items if v != value]
+    items.insert(0, value)
+    del items[10:]
+    parser.set("General", key, ", ".join(items))
+
+update("IpHistory", ip)
+update("PortHistory", port)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as handle:
+    parser.write(handle)
+PY
+        fi
+    else
+        # Distinguish "the phone is not offering adb at all" from "the phone
+        # is offering adb on a port we cannot use". The first needs the user
+        # to turn on wireless debugging; the second is ours to retry.
+        failures=$((failures + 1))
+        if phone_offering_adb; then
+            log "discovery found no usable endpoint"
+        else
+            log "device unreachable or wireless debugging is off"
+        fi
+    fi
+    rm -f "$RESULT_FILE"
+    # 30 * 2^failures, capped at 300s: a phone that is simply away stops
+    # costing a discovery round every minute.
+    exp=$failures
+    [ "$exp" -gt 3 ] && exp=3
+    delay=$((30 * (1 << exp)))
+    sleep "$delay"
+done
