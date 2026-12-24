@@ -69,35 +69,57 @@ OBS.
 ### The v4l2loopback rule
 
 The device must advertise **Video Capture** so that conferencing apps can
-open it as a camera. That is what `exclusive_caps=0` gives:
+open it as a camera. The `exclusive_caps` module parameter decides what
+the node claims, and the two modes behave very differently — measured on
+this host, not just read from the docs:
 
 ```
 # /etc/modprobe.d/v4l2loopback.conf
-options v4l2loopback devices=1 exclusive_caps=0 card_label="Android Webcam" video_nr=0
+options v4l2loopback devices=1 exclusive_caps=1 card_label="Android Webcam" video_nr=0
 ```
 
-With `exclusive_caps=1` the device announces **Output only** until a
-producer attaches to it, then switches to **Capture only**. Upstream
-scrcpy recommends that mode for Chrome/WebRTC, because some applications
-refuse to open a device that also advertises output.
+- `exclusive_caps=0` advertises **Capture and Output together, always**.
+  `ffplay`, `ffmpeg` and PipeWire all open it happily — and Chromium
+  browsers enumerate **zero** cameras. Chrome, Brave, Zen and therefore
+  Meet/Zoom in a tab skip any device whose caps include output, treating
+  it as a mem2mem device. This was verified with Playwright:
+  `enumerateDevices()` returned no videoinput at all.
+- `exclusive_caps=1` reports **Output only** until a reader attaches,
+  then **Capture only**. Chromium's enumeration open is itself the
+  attach, so the device appears in camera pickers and `getUserMedia`
+  returns real frames (verified: 1280x960@30 from the 1920x1440 stream).
+  The cost is that the node is output-only when nothing holds it, which
+  is exactly the state a picker should not offer anyway.
 
-The trade-off is ordering:
+The earlier note here had the trade-off backwards: `=0` does not make
+the device "always visible" — it makes it visible to everything except
+the browsers that matter most. `=1` is the mode this setup runs, and it
+is also upstream scrcpy's recommendation for Chrome/WebRTC.
 
-- `exclusive_caps=0` announces Capture and Output together, so a browser
-  can open the camera at any time, including before the stream starts. The
-  device is then listed as a camera the whole time. Some applications
-  refuse a device with both capabilities.
-- `exclusive_caps=1` hides the device from camera pickers until the
-  producer attaches, so the camera only appears while the stream runs.
+The one real casualty of `=1` is Iriun Webcam, which could not enumerate
+the node in that mode; Iriun has since been uninstalled on this host.
 
-On this host the module is loaded with `exclusive_caps=0` and the device
-reports both capabilities, which is why it is always visible as "Android
-Webcam". Verify the effective setting with:
+On this host the module is loaded with `exclusive_caps=1`; while the
+stream runs the device reports:
+
+```
+Capabilities     : 0x85200001
+		Video Capture
+	Device Caps      : 0x05200001
+		Video Capture
+```
+
+Verify the effective setting with:
 
 ```bash
 cat /sys/module/v4l2loopback/parameters/exclusive_caps
 v4l2-ctl -d /dev/video0 --all | grep -A4 "Device Caps"
 ```
+
+Changing the parameter needs a module reload with no stream running:
+`systemctl --user stop android-webcam.service`, then
+`rmmod v4l2loopback && modprobe v4l2loopback`, then start the service
+again.
 
 `card_label` is what makes it appear as "Android Webcam" in a camera
 picker rather than "v4l2 loopback".
@@ -549,8 +571,12 @@ advertising 1920x1080. Readers that check the frame's byte count against
 the advertised size — ffmpeg's v4l2 demuxer and anything built on it —
 drop every frame and see no picture. Sizes whose dimensions are both
 multiples of 16 (1280x720, 1920x1440, 3840x2160) arrive exactly as
-advertised. `webcam start` logs a note when the requested size is not
-aligned, and `webcam capture` reads through `v4l2-ctl` and derives the
+advertised. When the phone's size list is known, `webcam start` snaps an
+unaligned request to the nearest aligned size it really supports
+(`nearest_aligned_size()` in `android_camera.py`) — a requested 1920x1080
+becomes 1920x1440 on the test phone — so what the loopback advertises is
+what arrives for every reader, not only the ones that tolerate the
+mismatch. `webcam capture` reads through `v4l2-ctl` and derives the
 real geometry from the byte count, so it works either way. The device's
 negotiated size is sticky across restarts: `workable_size()` now moves
 the device to the requested size whenever the phone can produce it,
